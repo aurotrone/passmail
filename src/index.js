@@ -509,6 +509,15 @@ a{color:var(--accent2);word-break:break-all}.foot{margin-top:30px;text-align:cen
 .chips{display:flex;gap:8px;flex-wrap:nowrap;overflow-x:auto;margin:14px 0;padding-bottom:2px}
 .chips button{flex:0 0 auto;padding:9px 17px;border-radius:999px;font-size:13.5px;background:var(--chip);color:var(--muted);font-weight:600}
 .chips button.on{background:linear-gradient(90deg,#8b5cf6,#3b82f6);color:#fff}
+.genrow{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:6px 0 18px}
+.genbox{border-radius:20px;padding:20px 16px;text-align:left;cursor:pointer;border:1px solid var(--line);background:var(--card2);color:var(--text);box-shadow:var(--shadow)}
+.genbox.primary{background:linear-gradient(135deg,#8b5cf6,#3b82f6);color:#fff;border:0}
+.genbox .gic{font-size:26px;display:block;margin-bottom:8px}
+.genbox b{font-size:17px;display:block}.genbox span{font-size:13px;opacity:.85;display:block;margin-top:3px;font-weight:500}
+.backbar{display:flex;align-items:center;gap:12px;margin:4px 0 14px}
+.backbtn{flex:0 0 auto;width:44px;height:44px;border-radius:14px;padding:0;font-size:20px;background:var(--card);border:1px solid var(--line);color:var(--text)}
+.backbar h2{font-size:20px;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.screen{animation:fade .18s ease}@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
 .pwrow{display:flex;gap:8px;align-items:center}.pwrow input{flex:1}
 .kv{font-size:14px;margin:5px 0;word-break:break-all}.kv b{color:var(--muted);font-weight:600}
 #passForm,#noteForm,#savedForm{background:var(--card);border:1px solid var(--line);border-radius:20px;padding:6px 18px 18px;margin:12px 0}
@@ -532,22 +541,39 @@ a{color:var(--accent2);word-break:break-all}.foot{margin-top:30px;text-align:cen
 <main id="app" class="hidden">
 <nav class="tabs"><button data-tab="mail" class="on">Mail</button><button data-tab="pass">Pass</button><button data-tab="notes">Notes</button><button data-tab="saved">Saved</button></nav>
 <section id="tab-mail">
-<div class="card panel"><div class="head"><div><h2>Generate temp mail</h2><p class="sub">Naam khali chhodo to random banega. Time choose karo kab tak chale.</p></div></div>
-<label>Custom name (optional)</label><input id="local" placeholder="jaise: aarav123" autocomplete="off">
-<div class="row"><div><label>Domain</label><select id="domain"></select></div>
-<div><label>Kitni der chale?</label><select id="expiry"><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="1d" selected>1 day</option><option value="7d">7 days</option><option value="never">Never (hamesha)</option></select></div></div>
-<p id="addrErr" class="err"></p><button class="full" id="createAddr">Generate mail</button></div>
-<div class="card"><div class="head"><div><h2>My Mails</h2><p class="sub">Kisi mail par tap karo, uska inbox khul jayega.</p></div></div>
-<div id="addresses"><div class="empty"><b>Loading…</b></div></div></div>
-<div class="card"><div class="head"><div><h2>Inbox</h2><p class="sub" id="inboxFor">Upar se ek mail tap karo.</p></div><span class="badge">Auto-check</span></div>
-<div id="inbox"><div class="empty"><b>Koi mail select nahi hai</b>My Mails me se ek par tap karo.</div></div></div>
-<div class="card panel hidden" id="reader"><h2 id="rSubject"></h2><p class="sub" id="rMeta"></p><div id="rOtp"></div><div class="msg" id="rBody"></div></div>
+<div id="mailHome" class="screen">
+<div class="genrow">
+<button class="genbox primary" id="genNew"><span class="gic">⚡</span><b>Generate New</b><span>Ek tap me random mail</span></button>
+<button class="genbox" id="genCustom"><span class="gic">✎</span><b>Custom</b><span>Apna naam + time choose karo</span></button>
+</div>
+<p id="genErr" class="err"></p>
+<div class="head"><div><h2>My Mails</h2><p class="sub">Kisi mail par tap karo, pura inbox khulega.</p></div></div>
+<div id="addresses"><div class="empty"><b>Loading…</b></div></div>
+</div>
+<div id="customScreen" class="screen hidden">
+<div class="backbar"><button class="backbtn" data-back="home">←</button><div><h2>Custom mail</h2><p class="sub">Naam, domain aur time choose karo.</p></div></div>
+<div class="panel" style="margin-top:0">
+<label>Custom name</label><input id="local" placeholder="jaise: aarav123" autocomplete="off">
+<label>Domain</label><select id="domain"></select>
+<label>Kitni der chale?</label><select id="expiry"><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="1d" selected>1 day</option><option value="7d">7 days</option><option value="never">Never (hamesha)</option></select>
+<p id="addrErr" class="err"></p><button class="full" id="createAddr">Mail banao</button>
+</div></div>
+<div id="inboxScreen" class="screen hidden">
+<div class="backbar"><button class="backbtn" data-back="home">←</button><div style="min-width:0"><h2 id="inboxFor">Inbox</h2><p class="sub">Har 12 second me auto-check</p></div><span class="badge" style="margin-left:auto">Live</span></div>
+<div class="actions" style="margin:0 0 6px"><button class="small ghost" id="copyAddr">Copy address</button><button class="small danger" id="burnAddr">Burn mail</button></div>
+<div id="inbox"></div>
+</div>
+<div id="messageScreen" class="screen hidden">
+<div class="backbar"><button class="backbtn" data-back="inbox">←</button><div><h2>Message</h2></div></div>
+<div class="panel" style="margin-top:0"><h2 id="rSubject" style="font-size:20px;white-space:normal"></h2><p class="sub" id="rMeta"></p><div id="rOtp"></div><div class="msg" id="rBody" style="max-height:none"></div>
+<div class="actions"><button class="small danger" id="delMsg">Delete message</button></div></div>
+</div>
 </section>
 <section id="tab-pass" class="hidden">
 <div class="card"><div class="head"><div><h2>My Passwords</h2><p class="sub">Saare pass yahan. + dabakar naya add karo.</p></div><button class="plus" id="passPlus">+</button></div>
 <input id="passSearch" placeholder="🔍  Search">
 <div class="chips" id="passCats"></div>
-<div id="passForm" class="hidden">
+<div id="passForm" class="hidden"><div class="backbar" style="margin-top:14px"><button class="backbtn" data-formback="passForm">←</button><h2>Password</h2></div>
 <label>Name *</label><input id="pName" placeholder="jaise: Instagram, HDFC Bank">
 <div class="row"><div><label>Number / Phone</label><input id="pNumber" placeholder="Phone number" inputmode="tel"></div>
 <div><label>Email / Username</label><input id="pEmail" placeholder="email ya username"></div></div>
@@ -564,7 +590,7 @@ a{color:var(--accent2);word-break:break-all}.foot{margin-top:30px;text-align:cen
 <section id="tab-notes" class="hidden">
 <div class="card"><div class="head"><div><h2>My Notes</h2><p class="sub">Bada content bhi paste kar sakte ho. + dabakar naya note.</p></div><button class="plus" id="notePlus">+</button></div>
 <input id="noteSearch" placeholder="🔍  Search">
-<div id="noteForm" class="hidden">
+<div id="noteForm" class="hidden"><div class="backbar" style="margin-top:14px"><button class="backbtn" data-formback="noteForm">←</button><h2>Note</h2></div>
 <label>Title</label><input id="noteTitle" placeholder="Note ka title">
 <label>Note (bada paste chalega)</label><textarea id="noteBody" class="big" placeholder="Yahan likho ya bada content paste karo…"></textarea>
 <p class="muted" id="noteCount">0 characters</p><p id="noteErr" class="err"></p>
@@ -573,7 +599,7 @@ a{color:var(--accent2);word-break:break-all}.foot{margin-top:30px;text-align:cen
 </section>
 <section id="tab-saved" class="hidden">
 <div class="card"><div class="head"><div><h2>Saved links</h2><p class="sub">Important links yahan rakho.</p></div><button class="plus" id="savedPlus">+</button></div>
-<div id="savedForm" class="hidden">
+<div id="savedForm" class="hidden"><div class="backbar" style="margin-top:14px"><button class="backbtn" data-formback="savedForm">←</button><h2>Saved link</h2></div>
 <label>Title</label><input id="savedTitle" placeholder="Kya save kar rahe ho?">
 <label>Link</label><input id="savedUrl" placeholder="https://…" inputmode="url">
 <label>Note</label><textarea id="savedNote" placeholder="Kyun save kiya?"></textarea>
@@ -615,7 +641,7 @@ el("gearBtn").onclick=function(){el("logout").click()};
 el("logout").onclick=function(){api("/api/auth/logout",{method:"POST"}).then(function(){state.user=null;showAuth()})};
 document.querySelectorAll(".tabs button").forEach(function(b){b.onclick=function(){
 document.querySelectorAll(".tabs button").forEach(function(x){x.classList.remove("on")});b.classList.add("on");
-["mail","pass","notes","saved"].forEach(function(t){el("tab-"+t).classList.toggle("hidden",t!==b.dataset.tab)})}});
+["mail","pass","notes","saved"].forEach(function(t){el("tab-"+t).classList.toggle("hidden",t!==b.dataset.tab)});if(b.dataset.tab==="mail")showMail("mailHome")});
 function loadAddresses(){api("/api/addresses").then(function(d){state.addresses=d.addresses;state.domains=d.domains;
 if(!d.addresses.length){el("addresses").innerHTML='<div class="empty"><b>Abhi koi mail nahi hai</b>Upar se pehla temp mail generate karo.</div>';return}
 el("addresses").innerHTML=d.addresses.map(function(a){
@@ -631,30 +657,44 @@ el("addresses").querySelectorAll("[data-burn]").forEach(function(b){b.onclick=fu
 if(!confirm("Ye mail aur iske saare messages delete kar dein?"))return;
 api("/api/addresses/"+b.dataset.burn,{method:"DELETE"}).then(function(){loadAddresses()})}});
 }).catch(function(e){el("addresses").innerHTML='<p class="err">'+esc(e.message)+"</p>"})}
+function showMail(name){["mailHome","customScreen","inboxScreen","messageScreen"].forEach(function(id){el(id).classList.toggle("hidden",id!==name)});window.scrollTo({top:0,behavior:"smooth"})}
+document.querySelectorAll("[data-back]").forEach(function(b){b.onclick=function(){showMail(b.dataset.back==="inbox"?"inboxScreen":"mailHome");if(b.dataset.back==="home"){loadAddresses()}}});
+document.querySelectorAll("[data-formback]").forEach(function(b){b.onclick=function(){el(b.dataset.formback).classList.add("hidden")}});
+el("genCustom").onclick=function(){el("addrErr").textContent="";showMail("customScreen")};
+el("genNew").onclick=function(){el("genErr").textContent="";el("genNew").disabled=true;
+api("/api/addresses",{method:"POST",body:{local_part:"",domain:state.domains[0],expiry:"1d"}})
+.then(function(d){el("genNew").disabled=false;state.addresses.unshift(d.address);loadAddresses();openInbox(d.address.id)})
+.catch(function(e){el("genNew").disabled=false;el("genErr").textContent=e.message})};
 el("createAddr").onclick=function(){el("addrErr").textContent="";
 api("/api/addresses",{method:"POST",body:{local_part:el("local").value,domain:el("domain").value,expiry:el("expiry").value}})
-.then(function(d){el("local").value="";loadAddresses();openInbox(d.address.id)}).catch(function(e){el("addrErr").textContent=e.message})};
+.then(function(d){el("local").value="";state.addresses.unshift(d.address);loadAddresses();openInbox(d.address.id)}).catch(function(e){el("addrErr").textContent=e.message})};
+el("copyAddr").onclick=function(){var a=state.addresses.filter(function(x){return x.id===state.currentAddress})[0];if(a)copyText(a.full_address,el("copyAddr"))};
+el("burnAddr").onclick=function(){if(!state.currentAddress||!confirm("Ye mail aur iske saare messages delete kar dein?"))return;
+api("/api/addresses/"+state.currentAddress,{method:"DELETE"}).then(function(){state.currentAddress=null;showMail("mailHome");loadAddresses()})};
 function openInbox(id){state.currentAddress=id;var a=state.addresses.filter(function(x){return x.id===id})[0];
-el("inboxFor").textContent=a?a.full_address:"";loadInbox();
-if(state.poll)clearInterval(state.poll);state.poll=setInterval(function(){if(state.currentAddress)loadInbox(true)},12000);
-el("inbox").scrollIntoView({behavior:"smooth",block:"center"})}
+el("inboxFor").textContent=a?a.full_address:"Inbox";showMail("inboxScreen");loadInbox();
+if(state.poll)clearInterval(state.poll);state.poll=setInterval(function(){if(state.currentAddress&&!el("inboxScreen").classList.contains("hidden"))loadInbox(true)},12000)}
 function loadInbox(quiet){if(!state.currentAddress)return;
 api("/api/messages?address_id="+encodeURIComponent(state.currentAddress)).then(function(d){
 el("inboxFor").textContent=d.address.full_address;
 if(!d.messages.length){el("inbox").innerHTML='<div class="empty"><b>Abhi koi mail nahi aaya</b>Har 12 second me check ho raha hai…</div>';return}
 el("inbox").innerHTML=d.messages.map(function(m){
-return '<div class="item"><div class="lrow">'+avatar(m.sender)+'<div class="lmain"><h3>'+esc(m.subject||"(no subject)")+'</h3><div class="meta">'+esc(m.sender)+'</div></div>'+(m.otp?'<span class="catchip">OTP</span>':"")+'</div><div class="meta" style="margin-top:8px">'+when(m.received_at)+'</div>'+
+return '<div class="item tap" data-openmsg="'+m.id+'"><div class="lrow">'+avatar(m.sender)+'<div class="lmain"><h3>'+esc(m.subject||"(no subject)")+'</h3><div class="meta">'+esc(m.sender)+'</div></div>'+(m.otp?'<span class="catchip">OTP</span>':"")+'</div><div class="meta" style="margin-top:8px">'+when(m.received_at)+'</div>'+
 (m.otp?otpBox(m.otp,true):"")+(m.preview?'<p class="preview">'+esc(m.preview)+'</p>':"")+
 '<div class="actions"><button class="small" data-open="'+m.id+'">Poora mail padho</button><button class="small danger" data-delmsg="'+m.id+'">Delete</button></div></div>'}).join("");
-el("inbox").querySelectorAll("[data-open]").forEach(function(b){b.onclick=function(){readMessage(b.dataset.open)}});
+el("inbox").querySelectorAll("[data-open]").forEach(function(b){b.onclick=function(e){e.stopPropagation();readMessage(b.dataset.open)}});
+el("inbox").querySelectorAll("[data-openmsg]").forEach(function(c){c.onclick=function(e){if(e.target.tagName!=="BUTTON")readMessage(c.dataset.openmsg)}});
 el("inbox").querySelectorAll("[data-otp]").forEach(function(b){b.onclick=function(){copyText(b.dataset.otp,b)}});
 el("inbox").querySelectorAll("[data-delmsg]").forEach(function(b){b.onclick=function(){api("/api/messages/"+b.dataset.delmsg,{method:"DELETE"}).then(function(){loadInbox();loadAddresses()})}});
 }).catch(function(e){if(!quiet)el("inbox").innerHTML='<p class="err">'+esc(e.message)+"</p>"})}
-function readMessage(id){api("/api/messages/"+id).then(function(d){var m=d.message;
-el("reader").classList.remove("hidden");el("rSubject").textContent=m.subject||"(no subject)";
+function readMessage(id){api("/api/messages/"+id).then(function(d){var m=d.message;state.currentMessage=m.id;
+el("rSubject").textContent=m.subject||"(no subject)";
 el("rMeta").textContent="From "+m.sender+" · to "+m.full_address+" · "+when(m.received_at);
-el("rOtp").innerHTML=m.otp?otpBox(m.otp,false):"";el("rBody").textContent=m.body_text||"(empty mail)";
-el("reader").scrollIntoView({behavior:"smooth"})})}
+el("rOtp").innerHTML=m.otp?otpBox(m.otp,true):"";el("rBody").textContent=m.body_text||"(empty mail)";
+el("rOtp").querySelectorAll("[data-otp]").forEach(function(b){b.onclick=function(){copyText(b.dataset.otp,b)}});
+showMail("messageScreen")})}
+el("delMsg").onclick=function(){if(!state.currentMessage||!confirm("Ye message delete kar dein?"))return;
+api("/api/messages/"+state.currentMessage,{method:"DELETE"}).then(function(){showMail("inboxScreen");loadInbox();loadAddresses()})};
 function loadPasswords(){api("/api/passwords").then(function(d){state.passwords=d.passwords;renderPass()}).catch(function(e){el("passwords").innerHTML='<p class="err">'+esc(e.message)+"</p>"})}
 function renderPass(){var q=el("passSearch").value.toLowerCase();
 var cats=["All"];state.passwords.forEach(function(p){if(cats.indexOf(p.category)<0)cats.push(p.category)});
