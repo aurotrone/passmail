@@ -148,9 +148,10 @@ function googleLogin(env) {
 // ---------- temp mail addresses ----------
 async function listAddresses(user, env) {
   const { results } = await env.DB.prepare(
-    `SELECT a.id, a.local_part, a.domain, a.full_address, a.created_at,
+    `SELECT a.id, a.local_part, a.domain, a.full_address, a.created_at, a.expires_at,
             (SELECT COUNT(*) FROM messages m WHERE m.address_id = a.id) AS message_count
-     FROM addresses a WHERE a.user_id = ? ORDER BY a.created_at DESC`).bind(user.id).all();
+     FROM addresses a WHERE a.user_id = ? AND (a.expires_at IS NULL OR a.expires_at > ?)
+     ORDER BY a.created_at DESC`).bind(user.id, now()).all();
   return json({ ok: true, domains: domains(env), addresses: results });
 }
 async function createAddress(request, user, env) {
@@ -164,12 +165,18 @@ async function createAddress(request, user, env) {
     local = randomLocalPart();
   }
   const full = local + "@" + domain;
-  const exists = await env.DB.prepare("SELECT id FROM addresses WHERE full_address = ?").bind(full).first();
-  if (exists) return err("That address is already taken. Try another name.", 409);
-  const id = uid();
-  await env.DB.prepare("INSERT INTO addresses (id, user_id, local_part, domain, full_address, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .bind(id, user.id, local, domain, full, now()).run();
-  return json({ ok: true, address: { id, local_part: local, domain, full_address: full, created_at: now(), message_count: 0 } }, 201);
+  const spans = { "1h": 3600000, "6h": 21600000, "1d": 86400000, "7d": 604800000, "never": null };
+  const expiryKey = String(b.expiry || "never");
+  if (!(expiryKey in spans)) return err("Expiry must be 1h, 6h, 1d, 7d or never");
+  const expiresAt = spans[expiryKey] === null ? null : now() + spans[expiryKey];
+  const exists = await env.DB.prepare("SELECT id, expires_at FROM addresses WHERE full_address = ?").bind(full).first();
+  if (exists && (exists.expires_at === null || exists.expires_at > now()))
+    return err("That address is already taken. Try another name.", 409);
+  if (exists) await env.DB.prepare("DELETE FROM addresses WHERE id = ?").bind(exists.id).run();
+  const id = uid(); const t = now();
+  await env.DB.prepare("INSERT INTO addresses (id, user_id, local_part, domain, full_address, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, user.id, local, domain, full, t, expiresAt).run();
+  return json({ ok: true, address: { id, local_part: local, domain, full_address: full, created_at: t, expires_at: expiresAt, message_count: 0 } }, 201);
 }
 async function burnAddress(user, env, id) {
   const res = await env.DB.prepare("DELETE FROM addresses WHERE id = ? AND user_id = ?").bind(id, user.id).run();
@@ -180,8 +187,8 @@ async function burnAddress(user, env, id) {
 // ---------- inbox ----------
 async function listMessages(request, user, env) {
   const addressId = new URL(request.url).searchParams.get("address_id") || "";
-  const addr = await env.DB.prepare("SELECT id, full_address FROM addresses WHERE id = ? AND user_id = ?")
-    .bind(addressId, user.id).first();
+  const addr = await env.DB.prepare("SELECT id, full_address FROM addresses WHERE id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > ?)")
+    .bind(addressId, user.id, now()).first();
   if (!addr) return err("Address not found", 404);
   const { results } = await env.DB.prepare(
     "SELECT id, sender, subject, otp, received_at, substr(body_text, 1, 160) AS preview FROM messages WHERE address_id = ? ORDER BY received_at DESC LIMIT 100")
@@ -214,7 +221,7 @@ async function listNotes(user, env) {
 async function createNote(request, user, env) {
   const b = await bodyJson(request);
   const title = String(b.title || "").trim().slice(0, 200);
-  const body = String(b.body || "").slice(0, 20000);
+  const body = String(b.body || "").slice(0, 200000);
   if (!title && !body) return err("Note is empty");
   const id = uid(); const t = now();
   await env.DB.prepare("INSERT INTO notes (id, user_id, title, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
@@ -224,7 +231,7 @@ async function createNote(request, user, env) {
 async function updateNote(request, user, env, id) {
   const b = await bodyJson(request);
   const title = String(b.title || "").trim().slice(0, 200);
-  const body = String(b.body || "").slice(0, 20000);
+  const body = String(b.body || "").slice(0, 200000);
   const res = await env.DB.prepare("UPDATE notes SET title = ?, body = ?, updated_at = ? WHERE id = ? AND user_id = ?")
     .bind(title, body, now(), id, user.id).run();
   if (!res.meta.changes) return err("Note not found", 404);
@@ -269,6 +276,51 @@ async function updateSaved(request, user, env, id) {
 async function deleteSaved(user, env, id) {
   const res = await env.DB.prepare("DELETE FROM saved_items WHERE id = ? AND user_id = ?").bind(id, user.id).run();
   if (!res.meta.changes) return err("Saved item not found", 404);
+  return json({ ok: true });
+}
+
+
+// ---------- password vault (Pass tab) ----------
+// NOTE: passwords are stored as plain text in the user's own D1 database
+// for now (no fake encryption claim). UI says this plainly.
+const PASS_CATEGORIES = ["Social", "Bank", "Shopping", "Work", "Other"];
+function cleanPass(b) {
+  let category = String(b.category || "Other").trim().slice(0, 40) || "Other";
+  return {
+    name: String(b.name || "").trim().slice(0, 120),
+    number: String(b.number || "").trim().slice(0, 40),
+    email: String(b.email || "").trim().slice(0, 200),
+    password: String(b.password || "").slice(0, 500),
+    description: String(b.description || "").slice(0, 5000),
+    category,
+  };
+}
+async function listPasswords(user, env) {
+  const { results } = await env.DB.prepare(
+    "SELECT id, name, number, email, password, description, category, created_at, updated_at FROM passwords WHERE user_id = ? ORDER BY category, name COLLATE NOCASE")
+    .bind(user.id).all();
+  return json({ ok: true, categories: PASS_CATEGORIES, passwords: results });
+}
+async function createPassword(request, user, env) {
+  const v = cleanPass(await bodyJson(request));
+  if (!v.name) return err("Name required");
+  if (!v.password && !v.email && !v.number) return err("Email/username, number ya password me se kuch dalo");
+  const id = uid(); const t = now();
+  await env.DB.prepare("INSERT INTO passwords (id, user_id, name, number, email, password, description, category, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind(id, user.id, v.name, v.number, v.email, v.password, v.description, v.category, t, t).run();
+  return json({ ok: true, password: { id, ...v, created_at: t, updated_at: t } }, 201);
+}
+async function updatePassword(request, user, env, id) {
+  const v = cleanPass(await bodyJson(request));
+  if (!v.name) return err("Name required");
+  const res = await env.DB.prepare("UPDATE passwords SET name=?, number=?, email=?, password=?, description=?, category=?, updated_at=? WHERE id=? AND user_id=?")
+    .bind(v.name, v.number, v.email, v.password, v.description, v.category, now(), id, user.id).run();
+  if (!res.meta.changes) return err("Password entry not found", 404);
+  return json({ ok: true });
+}
+async function deletePassword(user, env, id) {
+  const res = await env.DB.prepare("DELETE FROM passwords WHERE id = ? AND user_id = ?").bind(id, user.id).run();
+  if (!res.meta.changes) return err("Password entry not found", 404);
   return json({ ok: true });
 }
 
@@ -331,8 +383,8 @@ export function parseMime(raw) {
 
 async function handleEmail(message, env) {
   const to = String(message.to || "").trim().toLowerCase();
-  const addr = await env.DB.prepare("SELECT id FROM addresses WHERE full_address = ?").bind(to).first();
-  if (!addr) { message.setReject("Address not found"); return; }
+  const addr = await env.DB.prepare("SELECT id, expires_at FROM addresses WHERE full_address = ?").bind(to).first();
+  if (!addr || (addr.expires_at !== null && addr.expires_at <= now())) { message.setReject("Address not found or expired"); return; }
   const raw = await new Response(message.raw).text();
   const parsed = parseMime(raw);
   const subject = parsed.subject || "(no subject)";
@@ -366,6 +418,10 @@ async function api(request, env, path) {
   if (path === "/api/notes" && method === "POST") return createNote(request, user, env);
   if ((m = path.match(/^\/api\/notes\/([\w-]+)$/)) && method === "PUT") return updateNote(request, user, env, m[1]);
   if ((m = path.match(/^\/api\/notes\/([\w-]+)$/)) && method === "DELETE") return deleteNote(user, env, m[1]);
+  if (path === "/api/passwords" && method === "GET") return listPasswords(user, env);
+  if (path === "/api/passwords" && method === "POST") return createPassword(request, user, env);
+  if ((m = path.match(/^\/api\/passwords\/([\w-]+)$/)) && method === "PUT") return updatePassword(request, user, env, m[1]);
+  if ((m = path.match(/^\/api\/passwords\/([\w-]+)$/)) && method === "DELETE") return deletePassword(user, env, m[1]);
   if (path === "/api/saved" && method === "GET") return listSaved(user, env);
   if (path === "/api/saved" && method === "POST") return createSaved(request, user, env);
   if ((m = path.match(/^\/api\/saved\/([\w-]+)$/)) && method === "PUT") return updateSaved(request, user, env, m[1]);
@@ -391,336 +447,291 @@ export default {
 
 // ---------- UI (modern minimal, mobile-first) ----------
 const UI_HTML = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en" data-theme="light"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Passmail — Temp Mail, Notes, Saved</title>
-<meta name="description" content="Apna temp mail, notes aur saved links — ek hi jagah.">
+<title>Passmail — Temp Mail, Pass, Notes</title>
+<script>try{var t=localStorage.getItem("passmail_theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
 <style>
-:root{
-  --bg:#0a0c11;--bg2:#10131d;--card:#151926;--card2:#1a1f30;--line:#262d42;
-  --text:#f2f4fa;--muted:#9aa4bd;--faint:#6b7590;
-  --accent:#6d7cff;--accent2:#8b5cf6;--danger:#ff6b6b;--ok:#3ddc97;
-  --radius:18px;--shadow:0 12px 32px rgba(0,0,0,.35);
-}
+:root{--bg:#f4f6fb;--card:#fff;--card2:#eef1f8;--line:#dde3f0;--text:#141a2a;--muted:#5b657d;--faint:#8a93a9;--accent:#5b6cff;--accent2:#8b5cf6;--danger:#d93a3a;--ok:#0a9d68;--input:#fff;--shadow:0 8px 24px rgba(20,26,42,.08)}
+html[data-theme=dark]{--bg:#0a0c11;--card:#151926;--card2:#1a1f30;--line:#262d42;--text:#f2f4fa;--muted:#9aa4bd;--faint:#6b7590;--danger:#ff6b6b;--ok:#3ddc97;--input:#0d1019;--shadow:0 12px 32px rgba(0,0,0,.35)}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html{scroll-behavior:smooth}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
-  background:radial-gradient(900px 420px at 50% -120px,rgba(109,124,255,.22),transparent 65%),var(--bg);
-  color:var(--text);line-height:1.5}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.5}
 .wrap{max-width:860px;margin:0 auto;padding:0 16px 72px}
-
-/* ---------- header ---------- */
-header{position:sticky;top:0;z-index:20;display:flex;justify-content:space-between;align-items:center;gap:12px;
-  padding:14px 0;margin-bottom:8px;background:linear-gradient(var(--bg) 78%,transparent)}
-.logo{display:flex;align-items:center;gap:10px;font-size:23px;font-weight:800;letter-spacing:-.5px}
-.logo .mark{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;color:#fff;flex:0 0 auto;
-  background:linear-gradient(135deg,var(--accent),var(--accent2));box-shadow:0 6px 18px rgba(109,124,255,.45)}
+header{position:sticky;top:0;z-index:20;display:flex;justify-content:space-between;align-items:center;gap:10px;padding:14px 0;background:var(--bg)}
+.logo{display:flex;align-items:center;gap:10px;font-size:23px;font-weight:800}
+.logo .mark{width:36px;height:36px;border-radius:11px;display:grid;place-items:center;color:#fff;background:linear-gradient(135deg,var(--accent),var(--accent2))}
 .logo span{color:var(--accent)}
-#who{color:var(--muted);font-size:13px;text-align:right;word-break:break-all;max-width:55%}
-
-/* ---------- cards & sections ---------- */
-.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);
-  border-radius:var(--radius);padding:20px;margin:16px 0;box-shadow:var(--shadow)}
-.card h2{margin:0;font-size:18px;letter-spacing:-.2px}
-.sub{color:var(--muted);font-size:14px;margin:6px 0 0}
+#who{color:var(--muted);font-size:13px;text-align:right;word-break:break-all}
+#themeBtn{flex:0 0 auto;width:44px;height:44px;border-radius:50%;padding:0;font-size:19px;background:var(--card);border:1px solid var(--line);color:var(--text)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;margin:16px 0;box-shadow:var(--shadow)}
+.card h2{margin:0;font-size:18px}.sub{color:var(--muted);font-size:14px;margin:6px 0 0}
 .head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px}
-.head .sub{margin-top:3px}
-.badge{flex:0 0 auto;font-size:12px;font-weight:700;color:var(--ok);border:1px solid rgba(61,220,151,.4);
-  background:rgba(61,220,151,.1);padding:4px 10px;border-radius:999px}
-h3{margin:0 0 6px;font-size:16px;letter-spacing:-.2px}
-p{margin:8px 0}
-label{display:block;font-size:13px;font-weight:600;color:var(--muted);margin:16px 0 7px}
-label:first-of-type{margin-top:6px}
-
-/* ---------- forms ---------- */
-input,select,textarea{width:100%;background:#0d1019;border:1px solid var(--line);color:var(--text);
-  border-radius:12px;padding:13px 14px;font-size:16px;font-family:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
-input::placeholder,textarea::placeholder{color:var(--faint)}
-input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(109,124,255,.22)}
-textarea{min-height:96px;resize:vertical}
-select{appearance:none}
-button{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:0;border-radius:12px;
-  padding:13px 18px;font-size:15px;font-weight:700;font-family:inherit;cursor:pointer;transition:transform .08s,opacity .15s}
-button:active{transform:scale(.98)}
-button.ghost{background:rgba(255,255,255,.04);border:1px solid var(--line);color:var(--text);font-weight:600}
-button.danger{background:transparent;border:1px solid rgba(255,107,107,.55);color:var(--danger);font-weight:600}
-button.small{padding:9px 13px;font-size:13px;border-radius:10px}
-button.full{width:100%}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:stretch}
-.row>*{flex:1;min-width:0}
-.row .fixed{flex:0 0 auto}
-.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
-.actions button{flex:1;min-width:96px}
+.badge{font-size:12px;font-weight:700;color:var(--ok);border:1px solid var(--ok);padding:4px 10px;border-radius:999px;white-space:nowrap}
+h3{margin:0 0 6px;font-size:16px}p{margin:8px 0}
+label{display:block;font-size:13px;font-weight:600;color:var(--muted);margin:14px 0 7px}
+input,select,textarea{width:100%;background:var(--input);border:1px solid var(--line);color:var(--text);border-radius:12px;padding:13px 14px;font-size:16px;font-family:inherit;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(91,108,255,.2)}
+textarea{min-height:110px;resize:vertical}textarea.big{min-height:220px}
+button{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;border:0;border-radius:12px;padding:13px 18px;font-size:15px;font-weight:700;font-family:inherit;cursor:pointer}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--text);font-weight:600}
+button.danger{background:transparent;border:1px solid var(--danger);color:var(--danger);font-weight:600}
+button.small{padding:9px 13px;font-size:13px;border-radius:10px}button.full{width:100%}
+button.plus{width:46px;height:46px;border-radius:50%;font-size:26px;padding:0;flex:0 0 auto;line-height:1}
+.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1;min-width:0}.row .fixed{flex:0 0 auto}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.actions button{flex:1;min-width:90px}
 .divider{display:flex;align-items:center;gap:12px;color:var(--faint);font-size:12px;margin:18px 0 4px}
 .divider:before,.divider:after{content:"";flex:1;height:1px;background:var(--line)}
-
-/* ---------- auth ---------- */
-#auth{max-width:440px;margin:26px auto 16px;padding:28px 24px}
-#auth h2{font-size:26px;letter-spacing:-.5px}
-#auth .sub{margin-bottom:18px}
-#authErr{min-height:0}
-.switchline{text-align:center;color:var(--muted);font-size:14px;margin-top:16px}
-#authSwitch{background:none;border:0;color:var(--accent);padding:4px;font-size:14px}
+#auth{max-width:440px;margin:26px auto 16px;padding:28px 24px}#auth h2{font-size:26px}
+.switchline{text-align:center;margin-top:16px}#authSwitch{background:none;border:0;color:var(--accent);padding:4px;font-size:14px}
 .domains{display:flex;flex-wrap:wrap;gap:7px;margin-top:14px}
-.domains i{font-style:normal;font-size:12px;color:var(--muted);border:1px solid var(--line);
-  background:rgba(255,255,255,.03);padding:5px 10px;border-radius:999px}
-
-/* ---------- tabs ---------- */
-.tabs{position:sticky;top:64px;z-index:15;display:flex;gap:6px;margin:10px 0 4px;padding:6px;
-  background:rgba(16,19,29,.92);border:1px solid var(--line);border-radius:16px;backdrop-filter:blur(10px)}
-.tabs button{flex:1;background:transparent;color:var(--muted);padding:11px 6px;border-radius:11px;font-size:15px}
-.tabs button.on{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff;
-  box-shadow:0 6px 16px rgba(109,124,255,.35)}
-
-/* ---------- list items ---------- */
-.item{border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0;background:rgba(255,255,255,.025)}
-.item:first-child{margin-top:2px}.item:last-child{margin-bottom:2px}
-.addr{font-weight:700;font-size:16px;word-break:break-all;letter-spacing:-.2px}
-.muted{color:var(--muted);font-size:13px}
-.meta{color:var(--faint);font-size:12.5px;margin-top:4px}
-.preview{color:var(--muted);font-size:14px;margin-top:8px;word-break:break-word;
-  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.domains i{font-style:normal;font-size:12px;color:var(--muted);border:1px solid var(--line);padding:5px 10px;border-radius:999px}
+.tabs{position:sticky;top:68px;z-index:15;display:flex;gap:6px;margin:10px 0 4px;padding:6px;background:var(--card);border:1px solid var(--line);border-radius:16px}
+.tabs button{flex:1;background:transparent;color:var(--muted);padding:11px 4px;border-radius:11px;font-size:15px}
+.tabs button.on{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#fff}
+.item{border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0;background:var(--card2)}
+.item.tap{cursor:pointer}.addr{font-weight:700;font-size:16px;word-break:break-all}
+.muted{color:var(--muted);font-size:13px}.meta{color:var(--faint);font-size:12.5px;margin-top:4px}
+.preview{color:var(--muted);font-size:14px;margin-top:8px;word-break:break-word}
 .empty{text-align:center;color:var(--muted);padding:26px 14px;border:1px dashed var(--line);border-radius:14px}
 .empty b{display:block;color:var(--text);font-size:15px;margin-bottom:4px}
-.otpbox{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
-  background:rgba(61,220,151,.08);border:1px solid rgba(61,220,151,.35);border-radius:14px;padding:12px 16px;margin:12px 0}
-.otp{font-size:34px;font-weight:800;letter-spacing:5px;color:var(--ok);line-height:1.15}
+.otpbox{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border:1px solid var(--ok);border-radius:14px;padding:12px 16px;margin:12px 0}
+.otp{font-size:34px;font-weight:800;letter-spacing:5px;color:var(--ok)}
 .otplabel{font-size:11px;font-weight:700;letter-spacing:1.5px;color:var(--muted);text-transform:uppercase}
-.msg{white-space:pre-wrap;word-break:break-word;line-height:1.65;background:#0d1019;
-  border:1px solid var(--line);border-radius:12px;padding:16px;font-size:15px}
-.err{color:var(--danger);font-size:14px}
-.err:not(:empty){background:rgba(255,107,107,.09);border:1px solid rgba(255,107,107,.35);
-  border-radius:10px;padding:10px 12px}
-.ok{color:var(--ok)}
-.hidden{display:none!important}
-a{color:var(--accent);word-break:break-all}
-#reader h2{word-break:break-word}
-.foot{margin-top:26px;text-align:center}
-.foot .muted{margin-top:12px}
-
-@media(max-width:560px){
-  .wrap{padding:0 13px 64px}
-  .card{padding:17px 15px;margin:13px 0}
-  #auth{margin-top:14px;padding:24px 18px}
-  .row{flex-direction:column}
-  .row .fixed{flex:1}
-  .actions button{min-width:0}
-  .otp{font-size:30px;letter-spacing:4px}
-  #who{display:none}
-  .tabs{top:62px}
-}
+.msg{white-space:pre-wrap;word-break:break-word;line-height:1.65;background:var(--input);border:1px solid var(--line);border-radius:12px;padding:16px;font-size:15px;max-height:420px;overflow:auto}
+.err{color:var(--danger);font-size:14px}.hidden{display:none!important}
+a{color:var(--accent);word-break:break-all}.foot{margin-top:26px;text-align:center}
+.cathead{font-size:13px;font-weight:800;letter-spacing:1px;text-transform:uppercase;color:var(--muted);margin:20px 0 4px}
+.chips{display:flex;gap:7px;flex-wrap:wrap;margin:12px 0}
+.chips button{padding:8px 14px;border-radius:999px;font-size:13px;background:transparent;border:1px solid var(--line);color:var(--muted)}
+.chips button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+.pwrow{display:flex;gap:8px;align-items:center}.pwrow input{flex:1}
+.kv{font-size:14px;margin:4px 0;word-break:break-all}.kv b{color:var(--muted);font-weight:600}
+@media(max-width:560px){.wrap{padding:0 13px 64px}.card{padding:17px 15px}.row{flex-direction:column}.row .fixed{flex:1}#who{display:none}.otp{font-size:30px}}
 </style></head><body><div class="wrap">
 <header>
-  <div class="logo"><span class="mark"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/></svg></span>Pass<span>mail</span></div>
-  <div id="who"></div>
+<div class="logo"><span class="mark"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/></svg></span>Pass<span>mail</span></div>
+<div id="who"></div><button id="themeBtn" title="Light / Dark">🌙</button>
 </header>
-
 <section id="auth" class="card hidden">
-  <h2 id="authTitle">Login</h2>
-  <p class="sub">Apna temp mail, notes aur saved links — sab ek hi account me.</p>
-  <div id="nameField" class="hidden"><label for="name">Name</label><input id="name" autocomplete="name" placeholder="Tumhara naam"></div>
-  <label for="email">Email</label>
-  <input id="email" type="email" autocomplete="email" placeholder="you@example.com">
-  <label for="password">Password</label>
-  <input id="password" type="password" autocomplete="current-password" placeholder="Kam se kam 8 characters">
-  <p id="authErr" class="err"></p>
-  <button id="authBtn" class="full">Login</button>
-  <div class="divider">ya</div>
-  <button class="ghost full" id="googleBtn">Continue with Google</button>
-  <p id="googleNote" class="muted" style="text-align:center"></p>
-  <p class="switchline"><button id="authSwitch">Create account</button></p>
-  <div class="domains"><i>@passmail.cc.cd</i><i>@aaravmail.cc.cd</i><i>@temppass.cc.cd</i></div>
+<h2 id="authTitle">Login</h2><p class="sub">Apna temp mail, passwords, notes — sab ek account me.</p>
+<div id="nameField" class="hidden"><label>Name</label><input id="name" autocomplete="name" placeholder="Tumhara naam"></div>
+<label>Email</label><input id="email" type="email" autocomplete="email" placeholder="you@example.com">
+<label>Password</label><input id="password" type="password" autocomplete="current-password" placeholder="Kam se kam 8 characters">
+<p id="authErr" class="err"></p><button id="authBtn" class="full">Login</button>
+<div class="divider">ya</div><button class="ghost full" id="googleBtn">Continue with Google</button>
+<p id="googleNote" class="muted" style="text-align:center"></p>
+<p class="switchline"><button id="authSwitch">New ho? Create account</button></p>
+<div class="domains"><i>@passmail.cc.cd</i><i>@aaravmail.cc.cd</i><i>@temppass.cc.cd</i></div>
 </section>
-
 <main id="app" class="hidden">
-  <nav class="tabs">
-    <button data-tab="mail" class="on">Mail</button>
-    <button data-tab="notes">Notes</button>
-    <button data-tab="saved">Saved</button>
-  </nav>
-
-  <section id="tab-mail">
-    <div class="card">
-      <div class="head"><div><h2>New temp address</h2>
-      <p class="sub">Naam khali chhodo to random address ban jayega.</p></div></div>
-      <div class="row">
-        <input id="local" placeholder="Apna naam (optional)" autocomplete="off">
-        <select id="domain" aria-label="Domain"></select>
-        <button class="fixed" id="createAddr">Create</button>
-      </div>
-      <p id="addrErr" class="err"></p>
-    </div>
-
-    <div class="card">
-      <div class="head"><div><h2>Your addresses</h2>
-      <p class="sub">Inbox kholo, address copy karo, ya burn karke khatam karo.</p></div></div>
-      <div id="addresses"><div class="empty"><b>Loading…</b>Ek second ruko.</div></div>
-    </div>
-
-    <div class="card">
-      <div class="head"><div><h2>Inbox</h2>
-      <p class="sub">Mail aate hi yahan dikhega. OTP bada aur clear milega.</p></div>
-      <span class="badge">Auto-check</span></div>
-      <div id="inbox"><div class="empty"><b>Koi address select nahi hai</b>Upar se ek address ka inbox kholo.</div></div>
-    </div>
-
-    <div class="card hidden" id="reader">
-      <div class="head"><div><h2 id="rSubject"></h2><p class="sub" id="rMeta"></p></div></div>
-      <div id="rOtp"></div>
-      <div class="msg" id="rBody"></div>
-    </div>
-  </section>
-
-  <section id="tab-notes" class="hidden">
-    <div class="card">
-      <div class="head"><div><h2>New note</h2>
-      <p class="sub">Kuch bhi likh ke save kar lo, sirf tumhe dikhega.</p></div></div>
-      <label for="noteTitle">Title</label>
-      <input id="noteTitle" placeholder="Note ka title">
-      <label for="noteBody">Note</label>
-      <textarea id="noteBody" placeholder="Yahan likho…"></textarea>
-      <p id="noteErr" class="err"></p>
-      <button id="addNote" class="full">Save note</button>
-    </div>
-    <div id="notes"></div>
-  </section>
-
-  <section id="tab-saved" class="hidden">
-    <div class="card">
-      <div class="head"><div><h2>Save a link</h2>
-      <p class="sub">Important links aur cheezein yahan safe rakho.</p></div></div>
-      <label for="savedTitle">Title</label>
-      <input id="savedTitle" placeholder="Kya save kar rahe ho?">
-      <label for="savedUrl">Link</label>
-      <input id="savedUrl" placeholder="https://…" inputmode="url">
-      <label for="savedNote">Note (optional)</label>
-      <textarea id="savedNote" placeholder="Kyun save kiya?"></textarea>
-      <p id="savedErr" class="err"></p>
-      <button id="addSaved" class="full">Save</button>
-    </div>
-    <div id="saved"></div>
-  </section>
-
-  <div class="foot">
-    <button class="ghost" id="logout">Logout</button>
-    <p class="muted">Passmail · passmail.cc.cd</p>
-  </div>
-</main>
+<nav class="tabs"><button data-tab="mail" class="on">Mail</button><button data-tab="pass">Pass</button><button data-tab="notes">Notes</button><button data-tab="saved">Saved</button></nav>
+<section id="tab-mail">
+<div class="card"><div class="head"><div><h2>Generate temp mail</h2><p class="sub">Naam khali chhodo to random banega. Time choose karo kab tak chale.</p></div></div>
+<label>Custom name (optional)</label><input id="local" placeholder="jaise: aarav123" autocomplete="off">
+<div class="row"><div><label>Domain</label><select id="domain"></select></div>
+<div><label>Kitni der chale?</label><select id="expiry"><option value="1h">1 hour</option><option value="6h">6 hours</option><option value="1d" selected>1 day</option><option value="7d">7 days</option><option value="never">Never (hamesha)</option></select></div></div>
+<p id="addrErr" class="err"></p><button class="full" id="createAddr">Generate mail</button></div>
+<div class="card"><div class="head"><div><h2>My Mails</h2><p class="sub">Kisi mail par tap karo, uska inbox khul jayega.</p></div></div>
+<div id="addresses"><div class="empty"><b>Loading…</b></div></div></div>
+<div class="card"><div class="head"><div><h2>Inbox</h2><p class="sub" id="inboxFor">Upar se ek mail tap karo.</p></div><span class="badge">Auto-check</span></div>
+<div id="inbox"><div class="empty"><b>Koi mail select nahi hai</b>My Mails me se ek par tap karo.</div></div></div>
+<div class="card hidden" id="reader"><h2 id="rSubject"></h2><p class="sub" id="rMeta"></p><div id="rOtp"></div><div class="msg" id="rBody"></div></div>
+</section>
+<section id="tab-pass" class="hidden">
+<div class="card"><div class="head"><div><h2>My Passwords</h2><p class="sub">Saare pass yahan. + dabakar naya add karo.</p></div><button class="plus" id="passPlus">+</button></div>
+<input id="passSearch" placeholder="Search karo… (name, email, category)">
+<div class="chips" id="passCats"></div>
+<div id="passForm" class="hidden">
+<label>Name *</label><input id="pName" placeholder="jaise: Instagram, HDFC Bank">
+<div class="row"><div><label>Number / Phone</label><input id="pNumber" placeholder="Phone number" inputmode="tel"></div>
+<div><label>Email / Username</label><input id="pEmail" placeholder="email ya username"></div></div>
+<label>Password</label><div class="pwrow"><input id="pPassword" type="password" placeholder="Password"><button class="ghost small fixed" id="pShow" type="button">Show</button></div>
+<label>Description</label><textarea id="pDesc" placeholder="Kuch note…"></textarea>
+<label>Category</label><select id="pCategory"><option>Social</option><option>Bank</option><option>Shopping</option><option>Work</option><option>Other</option><option value="__custom">Custom…</option></select>
+<div id="pCustomWrap" class="hidden"><label>Apni category</label><input id="pCustom" placeholder="Category ka naam"></div>
+<p id="passErr" class="err"></p>
+<div class="row"><button id="passSave">Save karo</button><button class="ghost" id="passCancel">Cancel</button></div>
 </div>
+<p class="muted">Note: pass tumhare apne database me save hote hain, abhi plain text me (encryption baad me).</p>
+<div id="passwords"></div></div>
+</section>
+<section id="tab-notes" class="hidden">
+<div class="card"><div class="head"><div><h2>My Notes</h2><p class="sub">Bada content bhi paste kar sakte ho. + dabakar naya note.</p></div><button class="plus" id="notePlus">+</button></div>
+<input id="noteSearch" placeholder="Notes search karo…">
+<div id="noteForm" class="hidden">
+<label>Title</label><input id="noteTitle" placeholder="Note ka title">
+<label>Note (bada paste chalega)</label><textarea id="noteBody" class="big" placeholder="Yahan likho ya bada content paste karo…"></textarea>
+<p class="muted" id="noteCount">0 characters</p><p id="noteErr" class="err"></p>
+<div class="row"><button id="addNote">Save note</button><button class="ghost" id="noteCancel">Cancel</button></div>
+</div><div id="notes"></div></div>
+</section>
+<section id="tab-saved" class="hidden">
+<div class="card"><div class="head"><div><h2>Saved links</h2><p class="sub">Important links yahan rakho.</p></div><button class="plus" id="savedPlus">+</button></div>
+<div id="savedForm" class="hidden">
+<label>Title</label><input id="savedTitle" placeholder="Kya save kar rahe ho?">
+<label>Link</label><input id="savedUrl" placeholder="https://…" inputmode="url">
+<label>Note</label><textarea id="savedNote" placeholder="Kyun save kiya?"></textarea>
+<p id="savedErr" class="err"></p>
+<div class="row"><button id="addSaved">Save</button><button class="ghost" id="savedCancel">Cancel</button></div>
+</div><div id="saved"></div></div>
+</section>
+<div class="foot"><button class="ghost" id="logout">Logout</button><p class="muted">Passmail · passmail.cc.cd</p></div>
+</main></div>
 <script>
-var state={user:null,domains:[],addresses:[],currentAddress:null,signup:false,poll:null};
+var state={user:null,domains:[],addresses:[],currentAddress:null,signup:false,poll:null,passwords:[],passCat:"All",editPass:null,notes:[],editNote:null};
 function el(id){return document.getElementById(id)}
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
-function api(path,opts){opts=opts||{};opts.headers={"content-type":"application/json"};
-  if(opts.body&&typeof opts.body!=="string")opts.body=JSON.stringify(opts.body);
-  return fetch(path,opts).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||"Something went wrong");return d})})}
+function api(p,o){o=o||{};o.headers={"content-type":"application/json"};if(o.body&&typeof o.body!=="string")o.body=JSON.stringify(o.body);
+return fetch(p,o).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||"Something went wrong");return d})})}
 function when(ts){return new Date(ts).toLocaleString()}
-function copyText(t){if(navigator.clipboard)navigator.clipboard.writeText(t)}
+function copyText(t,b){if(navigator.clipboard)navigator.clipboard.writeText(t);if(b){var o=b.textContent;b.textContent="Copied ✓";setTimeout(function(){b.textContent=o},1200)}}
 function otpBox(otp,btn){return '<div class="otpbox"><div><div class="otplabel">OTP Code</div><div class="otp">'+esc(otp)+'</div></div>'+(btn?'<button class="small ghost" data-otp="'+esc(otp)+'">Copy OTP</button>':"")+'</div>'}
-
+function expiryText(a){if(!a.expires_at)return "Hamesha chalega";var ms=a.expires_at-Date.now();if(ms<=0)return "Expire ho gaya";
+var h=Math.floor(ms/3600000),m=Math.floor(ms%3600000/60000);return h>=24?Math.floor(h/24)+" din "+(h%24)+" ghante bache":h+" ghante "+m+" min bache"}
+function setTheme(t){document.documentElement.dataset.theme=t;el("themeBtn").textContent=t==="dark"?"☀️":"🌙";try{localStorage.setItem("passmail_theme",t)}catch(e){}}
+setTheme(document.documentElement.dataset.theme||"light");
+el("themeBtn").onclick=function(){setTheme(document.documentElement.dataset.theme==="dark"?"light":"dark")};
 function showAuth(){el("auth").classList.remove("hidden");el("app").classList.add("hidden");el("who").textContent=""}
 function showApp(){el("auth").classList.add("hidden");el("app").classList.remove("hidden");
-  el("who").textContent=state.user.name+" · "+state.user.email;
-  el("domain").innerHTML=state.domains.map(function(d){return '<option value="'+esc(d)+'">@'+esc(d)+"</option>"}).join("");
-  loadAddresses();loadNotes();loadSaved()}
-
+el("who").textContent=state.user.name+" · "+state.user.email;
+el("domain").innerHTML=state.domains.map(function(d){return '<option value="'+esc(d)+'">@'+esc(d)+"</option>"}).join("");
+loadAddresses();loadPasswords();loadNotes();loadSaved()}
 el("authSwitch").onclick=function(){state.signup=!state.signup;
-  el("authTitle").textContent=state.signup?"Create account":"Login";
-  el("authBtn").textContent=state.signup?"Create account":"Login";
-  el("authSwitch").textContent=state.signup?"Already have an account? Login":"New ho? Create account";
-  el("nameField").classList.toggle("hidden",!state.signup)};
-el("authBtn").onclick=function(){el("authErr").textContent="";
-  var payload={email:el("email").value,password:el("password").value};
-  if(state.signup)payload.name=el("name").value;
-  api(state.signup?"/api/auth/signup":"/api/auth/login",{method:"POST",body:payload})
-    .then(function(d){state.user=d.user;showApp()})
-    .catch(function(e){el("authErr").textContent=e.message})};
+el("authTitle").textContent=state.signup?"Create account":"Login";el("authBtn").textContent=state.signup?"Create account":"Login";
+el("authSwitch").textContent=state.signup?"Already have an account? Login":"New ho? Create account";
+el("nameField").classList.toggle("hidden",!state.signup)};
+el("authBtn").onclick=function(){el("authErr").textContent="";var p={email:el("email").value,password:el("password").value};
+if(state.signup)p.name=el("name").value;
+api(state.signup?"/api/auth/signup":"/api/auth/login",{method:"POST",body:p}).then(function(d){state.user=d.user;showApp()}).catch(function(e){el("authErr").textContent=e.message})};
 el("googleBtn").onclick=function(){api("/api/auth/google").catch(function(e){el("googleNote").textContent=e.message})};
 el("logout").onclick=function(){api("/api/auth/logout",{method:"POST"}).then(function(){state.user=null;showAuth()})};
-
 document.querySelectorAll(".tabs button").forEach(function(b){b.onclick=function(){
-  document.querySelectorAll(".tabs button").forEach(function(x){x.classList.remove("on")});
-  b.classList.add("on");
-  ["mail","notes","saved"].forEach(function(t){el("tab-"+t).classList.toggle("hidden",t!==b.dataset.tab)})}});
-
+document.querySelectorAll(".tabs button").forEach(function(x){x.classList.remove("on")});b.classList.add("on");
+["mail","pass","notes","saved"].forEach(function(t){el("tab-"+t).classList.toggle("hidden",t!==b.dataset.tab)})}});
 function loadAddresses(){api("/api/addresses").then(function(d){state.addresses=d.addresses;state.domains=d.domains;
-  if(!state.addresses.length){el("addresses").innerHTML='<div class="empty"><b>Abhi koi address nahi hai</b>Upar se pehla temp address banao.</div>';return}
-  el("addresses").innerHTML=state.addresses.map(function(a){
-    return '<div class="item"><div class="addr">'+esc(a.full_address)+'</div>'+
-    '<div class="meta">'+a.message_count+' mail · bana '+when(a.created_at)+'</div>'+
-    '<div class="actions"><button class="small" data-inbox="'+a.id+'">Inbox kholo</button>'+
-    '<button class="small ghost" data-copy="'+esc(a.full_address)+'">Copy</button>'+
-    '<button class="small danger" data-burn="'+a.id+'">Burn</button></div></div>'}).join("");
-  el("addresses").querySelectorAll("[data-inbox]").forEach(function(b){b.onclick=function(){openInbox(b.dataset.inbox)}});
-  el("addresses").querySelectorAll("[data-copy]").forEach(function(b){b.onclick=function(){copyText(b.dataset.copy);b.textContent="Copied ✓"}});
-  el("addresses").querySelectorAll("[data-burn]").forEach(function(b){b.onclick=function(){
-    if(!confirm("Ye address aur iske saare mail delete kar dein?"))return;
-    api("/api/addresses/"+b.dataset.burn,{method:"DELETE"}).then(function(){
-      if(state.currentAddress===b.dataset.burn){state.currentAddress=null;el("inbox").innerHTML='<div class="empty"><b>Koi address select nahi hai</b>Upar se ek address ka inbox kholo.</div>'}
-      loadAddresses()})}});
+if(!d.addresses.length){el("addresses").innerHTML='<div class="empty"><b>Abhi koi mail nahi hai</b>Upar se pehla temp mail generate karo.</div>';return}
+el("addresses").innerHTML=d.addresses.map(function(a){
+return '<div class="item tap" data-tap="'+a.id+'"><div class="addr">'+esc(a.full_address)+'</div>'+
+'<div class="meta">'+a.message_count+' mail · '+expiryText(a)+'</div>'+
+'<div class="actions"><button class="small" data-inbox="'+a.id+'">Inbox kholo</button>'+
+'<button class="small ghost" data-copy="'+esc(a.full_address)+'">Copy</button>'+
+'<button class="small danger" data-burn="'+a.id+'">Burn</button></div></div>'}).join("");
+el("addresses").querySelectorAll("[data-tap]").forEach(function(c){c.onclick=function(e){if(e.target.tagName!=="BUTTON")openInbox(c.dataset.tap)}});
+el("addresses").querySelectorAll("[data-inbox]").forEach(function(b){b.onclick=function(){openInbox(b.dataset.inbox)}});
+el("addresses").querySelectorAll("[data-copy]").forEach(function(b){b.onclick=function(){copyText(b.dataset.copy,b)}});
+el("addresses").querySelectorAll("[data-burn]").forEach(function(b){b.onclick=function(){
+if(!confirm("Ye mail aur iske saare messages delete kar dein?"))return;
+api("/api/addresses/"+b.dataset.burn,{method:"DELETE"}).then(function(){loadAddresses()})}});
 }).catch(function(e){el("addresses").innerHTML='<p class="err">'+esc(e.message)+"</p>"})}
-
 el("createAddr").onclick=function(){el("addrErr").textContent="";
-  api("/api/addresses",{method:"POST",body:{local_part:el("local").value,domain:el("domain").value}})
-    .then(function(d){el("local").value="";loadAddresses();openInbox(d.address.id)})
-    .catch(function(e){el("addrErr").textContent=e.message})};
-
-function openInbox(id){state.currentAddress=id;loadInbox();
-  if(state.poll)clearInterval(state.poll);
-  state.poll=setInterval(function(){if(state.currentAddress)loadInbox(true)},12000)}
+api("/api/addresses",{method:"POST",body:{local_part:el("local").value,domain:el("domain").value,expiry:el("expiry").value}})
+.then(function(d){el("local").value="";loadAddresses();openInbox(d.address.id)}).catch(function(e){el("addrErr").textContent=e.message})};
+function openInbox(id){state.currentAddress=id;var a=state.addresses.filter(function(x){return x.id===id})[0];
+el("inboxFor").textContent=a?a.full_address:"";loadInbox();
+if(state.poll)clearInterval(state.poll);state.poll=setInterval(function(){if(state.currentAddress)loadInbox(true)},12000);
+el("inbox").scrollIntoView({behavior:"smooth",block:"center"})}
 function loadInbox(quiet){if(!state.currentAddress)return;
-  api("/api/messages?address_id="+encodeURIComponent(state.currentAddress)).then(function(d){
-    if(!d.messages.length){el("inbox").innerHTML='<div class="empty"><b>Abhi koi mail nahi aaya</b>'+esc(d.address.full_address)+' par mail bhejo, har 12 second me check ho raha hai…</div>';return}
-    el("inbox").innerHTML='<p class="muted" style="margin-top:0">'+esc(d.address.full_address)+'</p>'+d.messages.map(function(m){
-      return '<div class="item"><h3>'+esc(m.subject||"(no subject)")+'</h3>'+
-      '<div class="meta">From '+esc(m.sender)+' · '+when(m.received_at)+'</div>'+
-      (m.otp?otpBox(m.otp,true):"")+
-      (m.preview?'<p class="preview">'+esc(m.preview)+'</p>':"")+
-      '<div class="actions"><button class="small" data-open="'+m.id+'">Poora mail padho</button>'+
-      '<button class="small danger" data-delmsg="'+m.id+'">Delete</button></div></div>'}).join("");
-    el("inbox").querySelectorAll("[data-open]").forEach(function(b){b.onclick=function(){readMessage(b.dataset.open)}});
-    el("inbox").querySelectorAll("[data-otp]").forEach(function(b){b.onclick=function(){copyText(b.dataset.otp);b.textContent="Copied ✓"}});
-    el("inbox").querySelectorAll("[data-delmsg]").forEach(function(b){b.onclick=function(){
-      api("/api/messages/"+b.dataset.delmsg,{method:"DELETE"}).then(function(){loadInbox();loadAddresses()})}});
-  }).catch(function(e){if(!quiet)el("inbox").innerHTML='<p class="err">'+esc(e.message)+"</p>"})}
+api("/api/messages?address_id="+encodeURIComponent(state.currentAddress)).then(function(d){
+el("inboxFor").textContent=d.address.full_address;
+if(!d.messages.length){el("inbox").innerHTML='<div class="empty"><b>Abhi koi mail nahi aaya</b>Har 12 second me check ho raha hai…</div>';return}
+el("inbox").innerHTML=d.messages.map(function(m){
+return '<div class="item"><h3>'+esc(m.subject||"(no subject)")+'</h3><div class="meta">From '+esc(m.sender)+' · '+when(m.received_at)+'</div>'+
+(m.otp?otpBox(m.otp,true):"")+(m.preview?'<p class="preview">'+esc(m.preview)+'</p>':"")+
+'<div class="actions"><button class="small" data-open="'+m.id+'">Poora mail padho</button><button class="small danger" data-delmsg="'+m.id+'">Delete</button></div></div>'}).join("");
+el("inbox").querySelectorAll("[data-open]").forEach(function(b){b.onclick=function(){readMessage(b.dataset.open)}});
+el("inbox").querySelectorAll("[data-otp]").forEach(function(b){b.onclick=function(){copyText(b.dataset.otp,b)}});
+el("inbox").querySelectorAll("[data-delmsg]").forEach(function(b){b.onclick=function(){api("/api/messages/"+b.dataset.delmsg,{method:"DELETE"}).then(function(){loadInbox();loadAddresses()})}});
+}).catch(function(e){if(!quiet)el("inbox").innerHTML='<p class="err">'+esc(e.message)+"</p>"})}
 function readMessage(id){api("/api/messages/"+id).then(function(d){var m=d.message;
-  el("reader").classList.remove("hidden");
-  el("rSubject").textContent=m.subject||"(no subject)";
-  el("rMeta").textContent="From "+m.sender+" · to "+m.full_address+" · "+when(m.received_at);
-  el("rOtp").innerHTML=m.otp?otpBox(m.otp,false):"";
-  el("rBody").textContent=m.body_text||"(empty mail)";
-  el("reader").scrollIntoView({behavior:"smooth"})})}
-
-function loadNotes(){api("/api/notes").then(function(d){
-  el("notes").innerHTML=d.notes.length?d.notes.map(function(n){
-    return '<div class="card"><h3>'+esc(n.title||"Untitled")+'</h3><div class="msg">'+esc(n.body)+'</div>'+
-    '<div class="meta">'+when(n.updated_at)+'</div><div class="actions"><button class="small danger" data-delnote="'+n.id+'">Delete</button></div></div>'}).join("")
-    :'<div class="card"><div class="empty"><b>Abhi koi note nahi hai</b>Upar pehla note likh ke save karo.</div></div>';
-  el("notes").querySelectorAll("[data-delnote]").forEach(function(b){b.onclick=function(){
-    api("/api/notes/"+b.dataset.delnote,{method:"DELETE"}).then(loadNotes)}});
-})}
+el("reader").classList.remove("hidden");el("rSubject").textContent=m.subject||"(no subject)";
+el("rMeta").textContent="From "+m.sender+" · to "+m.full_address+" · "+when(m.received_at);
+el("rOtp").innerHTML=m.otp?otpBox(m.otp,false):"";el("rBody").textContent=m.body_text||"(empty mail)";
+el("reader").scrollIntoView({behavior:"smooth"})})}
+function loadPasswords(){api("/api/passwords").then(function(d){state.passwords=d.passwords;renderPass()}).catch(function(e){el("passwords").innerHTML='<p class="err">'+esc(e.message)+"</p>"})}
+function renderPass(){var q=el("passSearch").value.toLowerCase();
+var cats=["All"];state.passwords.forEach(function(p){if(cats.indexOf(p.category)<0)cats.push(p.category)});
+el("passCats").innerHTML=cats.map(function(c){return '<button data-cat="'+esc(c)+'" class="'+(state.passCat===c?"on":"")+'">'+esc(c)+"</button>"}).join("");
+el("passCats").querySelectorAll("[data-cat]").forEach(function(b){b.onclick=function(){state.passCat=b.dataset.cat;renderPass()}});
+var list=state.passwords.filter(function(p){return (state.passCat==="All"||p.category===state.passCat)&&
+(!q||(p.name+" "+p.email+" "+p.number+" "+p.category+" "+p.description).toLowerCase().indexOf(q)>=0)});
+if(!list.length){el("passwords").innerHTML='<div class="empty"><b>Koi pass nahi mila</b>+ dabakar pehla pass add karo.</div>';return}
+var html="",lastCat=null;
+list.forEach(function(p){if(p.category!==lastCat){html+='<div class="cathead">'+esc(p.category)+"</div>";lastCat=p.category}
+html+='<div class="item"><h3>'+esc(p.name)+'</h3>'+
+(p.email?'<div class="kv"><b>Email/User:</b> '+esc(p.email)+'</div>':"")+
+(p.number?'<div class="kv"><b>Number:</b> '+esc(p.number)+'</div>':"")+
+(p.password?'<div class="kv"><b>Password:</b> <span data-pw="'+p.id+'">••••••••</span></div>':"")+
+(p.description?'<p class="preview">'+esc(p.description)+'</p>':"")+
+'<div class="actions">'+(p.password?'<button class="small ghost" data-show="'+p.id+'">Show</button><button class="small ghost" data-copypw="'+p.id+'">Copy pass</button>':"")+
+'<button class="small" data-editpass="'+p.id+'">Edit</button><button class="small danger" data-delpass="'+p.id+'">Delete</button></div></div>'});
+el("passwords").innerHTML=html;
+el("passwords").querySelectorAll("[data-show]").forEach(function(b){b.onclick=function(){
+var p=state.passwords.filter(function(x){return x.id===b.dataset.show})[0];var s=el("passwords").querySelector('[data-pw="'+p.id+'"]');
+var show=s.textContent.indexOf("•")>=0;s.textContent=show?p.password:"••••••••";b.textContent=show?"Hide":"Show"}});
+el("passwords").querySelectorAll("[data-copypw]").forEach(function(b){b.onclick=function(){
+var p=state.passwords.filter(function(x){return x.id===b.dataset.copypw})[0];copyText(p.password,b)}});
+el("passwords").querySelectorAll("[data-editpass]").forEach(function(b){b.onclick=function(){
+var p=state.passwords.filter(function(x){return x.id===b.dataset.editpass})[0];state.editPass=p.id;
+el("pName").value=p.name;el("pNumber").value=p.number;el("pEmail").value=p.email;el("pPassword").value=p.password;el("pDesc").value=p.description;
+var opts=["Social","Bank","Shopping","Work","Other"];
+if(opts.indexOf(p.category)>=0){el("pCategory").value=p.category;el("pCustomWrap").classList.add("hidden")}
+else{el("pCategory").value="__custom";el("pCustom").value=p.category;el("pCustomWrap").classList.remove("hidden")}
+el("passForm").classList.remove("hidden");el("passForm").scrollIntoView({behavior:"smooth"})}});
+el("passwords").querySelectorAll("[data-delpass]").forEach(function(b){b.onclick=function(){
+if(!confirm("Ye pass delete kar dein?"))return;
+api("/api/passwords/"+b.dataset.delpass,{method:"DELETE"}).then(loadPasswords)}})}
+el("passSearch").oninput=renderPass;
+el("passPlus").onclick=function(){state.editPass=null;["pName","pNumber","pEmail","pPassword","pDesc","pCustom"].forEach(function(i){el(i).value=""});
+el("passForm").classList.toggle("hidden")};
+el("passCancel").onclick=function(){el("passForm").classList.add("hidden");state.editPass=null};
+el("pShow").onclick=function(){var i=el("pPassword");i.type=i.type==="password"?"text":"password";el("pShow").textContent=i.type==="password"?"Show":"Hide"};
+el("pCategory").onchange=function(){el("pCustomWrap").classList.toggle("hidden",el("pCategory").value!=="__custom")};
+el("passSave").onclick=function(){el("passErr").textContent="";
+var cat=el("pCategory").value==="__custom"?(el("pCustom").value.trim()||"Other"):el("pCategory").value;
+var body={name:el("pName").value,number:el("pNumber").value,email:el("pEmail").value,password:el("pPassword").value,description:el("pDesc").value,category:cat};
+var req=state.editPass?api("/api/passwords/"+state.editPass,{method:"PUT",body:body}):api("/api/passwords",{method:"POST",body:body});
+req.then(function(){el("passForm").classList.add("hidden");state.editPass=null;loadPasswords()}).catch(function(e){el("passErr").textContent=e.message})};
+function loadNotes(){api("/api/notes").then(function(d){state.notes=d.notes;renderNotes()})}
+function renderNotes(){var q=el("noteSearch").value.toLowerCase();
+var list=state.notes.filter(function(n){return !q||(n.title+" "+n.body).toLowerCase().indexOf(q)>=0});
+el("notes").innerHTML=list.length?list.map(function(n){
+return '<div class="item"><h3>'+esc(n.title||"Untitled")+'</h3><div class="msg">'+esc(n.body)+'</div>'+
+'<div class="meta">'+when(n.updated_at)+' · '+n.body.length+' characters</div>'+
+'<div class="actions"><button class="small" data-editnote="'+n.id+'">Edit</button><button class="small danger" data-delnote="'+n.id+'">Delete</button></div></div>'}).join("")
+:'<div class="empty"><b>Abhi koi note nahi hai</b>+ dabakar pehla note banao.</div>';
+el("notes").querySelectorAll("[data-editnote]").forEach(function(b){b.onclick=function(){
+var n=state.notes.filter(function(x){return x.id===b.dataset.editnote})[0];state.editNote=n.id;
+el("noteTitle").value=n.title;el("noteBody").value=n.body;el("noteCount").textContent=n.body.length+" characters";
+el("noteForm").classList.remove("hidden");el("noteForm").scrollIntoView({behavior:"smooth"})}});
+el("notes").querySelectorAll("[data-delnote]").forEach(function(b){b.onclick=function(){
+if(!confirm("Ye note delete kar dein?"))return;
+api("/api/notes/"+b.dataset.delnote,{method:"DELETE"}).then(loadNotes)}})}
+el("noteSearch").oninput=renderNotes;
+el("noteBody").oninput=function(){el("noteCount").textContent=el("noteBody").value.length+" characters"};
+el("notePlus").onclick=function(){state.editNote=null;el("noteTitle").value="";el("noteBody").value="";el("noteCount").textContent="0 characters";el("noteForm").classList.toggle("hidden")};
+el("noteCancel").onclick=function(){el("noteForm").classList.add("hidden");state.editNote=null};
 el("addNote").onclick=function(){el("noteErr").textContent="";
-  api("/api/notes",{method:"POST",body:{title:el("noteTitle").value,body:el("noteBody").value}})
-    .then(function(){el("noteTitle").value="";el("noteBody").value="";loadNotes()})
-    .catch(function(e){el("noteErr").textContent=e.message})};
-
+var body={title:el("noteTitle").value,body:el("noteBody").value};
+var req=state.editNote?api("/api/notes/"+state.editNote,{method:"PUT",body:body}):api("/api/notes",{method:"POST",body:body});
+req.then(function(){el("noteForm").classList.add("hidden");state.editNote=null;loadNotes()}).catch(function(e){el("noteErr").textContent=e.message})};
 function loadSaved(){api("/api/saved").then(function(d){
-  el("saved").innerHTML=d.items.length?d.items.map(function(s){
-    return '<div class="card"><h3>'+esc(s.title||"Untitled")+'</h3>'+
-    (s.url?'<p><a href="'+esc(s.url)+'" target="_blank" rel="noopener noreferrer">'+esc(s.url)+"</a></p>":"")+
-    (s.note?'<div class="msg">'+esc(s.note)+"</div>":"")+
-    '<div class="meta">'+when(s.updated_at)+'</div><div class="actions"><button class="small danger" data-delsaved="'+s.id+'">Delete</button></div></div>'}).join("")
-    :'<div class="card"><div class="empty"><b>Abhi kuch save nahi hai</b>Upar pehla link save karo.</div></div>';
-  el("saved").querySelectorAll("[data-delsaved]").forEach(function(b){b.onclick=function(){
-    api("/api/saved/"+b.dataset.delsaved,{method:"DELETE"}).then(loadSaved)}});
-})}
+el("saved").innerHTML=d.items.length?d.items.map(function(s){
+return '<div class="item"><h3>'+esc(s.title||"Untitled")+'</h3>'+
+(s.url?'<p><a href="'+esc(s.url)+'" target="_blank" rel="noopener noreferrer">'+esc(s.url)+"</a></p>":"")+
+(s.note?'<div class="msg">'+esc(s.note)+"</div>":"")+
+'<div class="meta">'+when(s.updated_at)+'</div><div class="actions"><button class="small danger" data-delsaved="'+s.id+'">Delete</button></div></div>'}).join("")
+:'<div class="empty"><b>Abhi kuch save nahi hai</b>+ dabakar pehla link save karo.</div>';
+el("saved").querySelectorAll("[data-delsaved]").forEach(function(b){b.onclick=function(){
+api("/api/saved/"+b.dataset.delsaved,{method:"DELETE"}).then(loadSaved)}})})}
+el("savedPlus").onclick=function(){el("savedForm").classList.toggle("hidden")};
+el("savedCancel").onclick=function(){el("savedForm").classList.add("hidden")};
 el("addSaved").onclick=function(){el("savedErr").textContent="";
-  api("/api/saved",{method:"POST",body:{title:el("savedTitle").value,url:el("savedUrl").value,note:el("savedNote").value}})
-    .then(function(){el("savedTitle").value="";el("savedUrl").value="";el("savedNote").value="";loadSaved()})
-    .catch(function(e){el("savedErr").textContent=e.message})};
-
+api("/api/saved",{method:"POST",body:{title:el("savedTitle").value,url:el("savedUrl").value,note:el("savedNote").value}})
+.then(function(){el("savedTitle").value="";el("savedUrl").value="";el("savedNote").value="";el("savedForm").classList.add("hidden");loadSaved()})
+.catch(function(e){el("savedErr").textContent=e.message})};
 api("/api/auth/me").then(function(d){state.domains=d.domains;
-  if(d.user){state.user=d.user;showApp()}else{showAuth();
-    if(!d.google_ready)el("googleNote").textContent="Google login abhi setup nahi hai. Email se login karo."}
+if(d.user){state.user=d.user;showApp()}else{showAuth();
+if(!d.google_ready)el("googleNote").textContent="Google login abhi setup nahi hai. Email se login karo."}
 }).catch(showAuth);
-</script></body></html>`;
+</script></body></html>
+`;
