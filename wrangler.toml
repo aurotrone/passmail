@@ -1,0 +1,23 @@
+name = "passmail"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Web app live on passmail.cc.cd; the other two domains route to the same
+# Worker so their root pages work too. Email Routing (catch-all -> this
+# Worker) is enabled per-zone in the Cloudflare dashboard, see README.
+routes = [
+  { pattern = "passmail.cc.cd", custom_domain = true },
+  { pattern = "www.passmail.cc.cd", custom_domain = true },
+  { pattern = "aaravmail.cc.cd", custom_domain = true },
+  { pattern = "temppass.cc.cd", custom_domain = true }
+]
+
+[vars]
+DOMAINS = "passmail.cc.cd,aaravmail.cc.cd,temppass.cc.cd"
+# GOOGLE_CLIENT_ID = ""   # set this (and GOOGLE_CLIENT_SECRET as a secret) to enable Google login
+
+[[d1_databases]]
+binding = "DB"
+database_name = "passmail-db"
+database_id = "ecfd6602-37de-4475-8b4d-7aeec7c8bc4d"
