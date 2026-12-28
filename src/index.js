@@ -527,7 +527,7 @@ a{color:var(--accent2);word-break:break-all}.foot{margin-top:30px;text-align:cen
 <div class="logo">Passmail</div>
 <div class="hbtns"><div id="who"></div><button id="themeBtn" class="iconbtn" title="Light / Dark"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="4.5" y="10.5" width="15" height="10" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg></button><button id="gearBtn" class="iconbtn" title="Logout"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg></button></div>
 </header>
-<section id="auth" class="card hidden">
+<section id="auth" class="card">
 <h2 id="authTitle">Login</h2><p class="sub">Apna temp mail, passwords, notes — sab ek account me.</p>
 <div id="nameField" class="hidden"><label>Name</label><input id="name" autocomplete="name" placeholder="Tumhara naam"></div>
 <label>Email</label><input id="email" type="email" autocomplete="email" placeholder="you@example.com">
@@ -641,7 +641,7 @@ el("gearBtn").onclick=function(){el("logout").click()};
 el("logout").onclick=function(){api("/api/auth/logout",{method:"POST"}).then(function(){state.user=null;showAuth()})};
 document.querySelectorAll(".tabs button").forEach(function(b){b.onclick=function(){
 document.querySelectorAll(".tabs button").forEach(function(x){x.classList.remove("on")});b.classList.add("on");
-["mail","pass","notes","saved"].forEach(function(t){el("tab-"+t).classList.toggle("hidden",t!==b.dataset.tab)});if(b.dataset.tab==="mail")showMail("mailHome")});
+["mail","pass","notes","saved"].forEach(function(t){el("tab-"+t).classList.toggle("hidden",t!==b.dataset.tab)});if(b.dataset.tab==="mail")showMail("mailHome")}});
 function loadAddresses(){api("/api/addresses").then(function(d){state.addresses=d.addresses;state.domains=d.domains;
 if(!d.addresses.length){el("addresses").innerHTML='<div class="empty"><b>Abhi koi mail nahi hai</b>Upar se pehla temp mail generate karo.</div>';return}
 el("addresses").innerHTML=d.addresses.map(function(a){
